@@ -47,11 +47,14 @@ Design rules (from the v2 task):
 
 from __future__ import annotations
 
+import json
 import re
 import shutil
 import subprocess
 import threading
 import time
+import urllib.error
+import urllib.request
 from dataclasses import dataclass, field
 from typing import Optional
 from urllib.parse import urlparse
@@ -76,6 +79,41 @@ _URL_PATTERNS = {
     "pinggy": re.compile(r"https://[a-zA-Z0-9-]+\.a\.(?:free\.)?pinggy\.(?:link|io)"),
     "zrok": re.compile(r"https://[a-zA-Z0-9-]+\.(?:share\.)?zrok\.io"),
 }
+
+
+def _ngrok_api_public_url() -> str:
+    """Return ngrok's public URL from its local API, or "" if unavailable.
+
+    ngrok runs a local web interface on 127.0.0.1:4040 with an API at
+    /api/tunnels listing the active tunnels and their public URLs.
+    This is the fallback when ngrok's stdout never yields a URL: ngrok
+    is a Go program, and when its stdout is a pipe (as here) Go buffers
+    the output instead of flushing each line the way it does on a
+    terminal — so the URL ngrok prints sits in its buffer and the
+    stdout reader sees nothing, while the same command in a normal
+    terminal shows the URL immediately. The local API does not depend
+    on stdout at all. Returns "" on any failure (API not up yet, no
+    tunnel, connection refused) so the caller can simply retry.
+    """
+    try:
+        req = urllib.request.Request(
+            "http://127.0.0.1:4040/api/tunnels",
+            headers={"Accept": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=2) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+    except Exception:
+        return ""
+    tunnels = data.get("tunnels") if isinstance(data, dict) else None
+    if not isinstance(tunnels, list):
+        return ""
+    for entry in tunnels:
+        if not isinstance(entry, dict):
+            continue
+        url = entry.get("public_url") or ""
+        if isinstance(url, str) and url.startswith("https://"):
+            return url
+    return ""
 
 OFFICIAL_DOWNLOADS = {
     "cloudflared": "https://developers.cloudflare.com/cloudflare-one/connections/connect/downloads/",
@@ -330,6 +368,36 @@ def start_tunnel(provider: str, mode: str, local_url: str,
 
     tunnel._reader = threading.Thread(target=_read, daemon=True)
     tunnel._reader.start()
+    if provider == "ngrok":
+        # Fallback for ngrok's stdout buffering: when ngrok's stdout is
+        # a pipe it buffers the URL instead of flushing it, so the reader
+        # above may see nothing even though the tunnel is up (the same
+        # command in a normal terminal shows the URL at once). Poll
+        # ngrok's local API until a URL appears, the tunnel stops, or
+        # 120s pass. The reader stays the primary path; this only fills
+        # in when stdout stays silent. Harmless if the API is down —
+        # _ngrok_api_public_url returns "" and we just retry.
+        def _poll_ngrok_api() -> None:
+            deadline = time.time() + 120.0
+            while time.time() < deadline:
+                if tunnel._stop_reader.is_set():
+                    return
+                if tunnel.public_url:
+                    return
+                if proc.poll() is not None:
+                    return
+                url = _ngrok_api_public_url()
+                if url and not tunnel.public_url:
+                    tunnel.public_url = url
+                    if on_url is not None:
+                        try:
+                            on_url(url)
+                        except Exception:
+                            pass
+                    return
+                time.sleep(1.0)
+
+        threading.Thread(target=_poll_ngrok_api, daemon=True).start()
     # Give the provider a moment to fail fast (bad binary, bad args).
     time.sleep(1.0)
     if proc.poll() is not None:
