@@ -45,7 +45,10 @@ exe = EXE(
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=True,
+    upx=False,  # UPX corrupts Qt6 DLLs: a UPX-packed exe fails at startup
+    # with "DLL load failed while importing QtCore" even when the VC++
+    # Redistributable is installed. The exe is larger without UPX, but it
+    # actually runs. Do not re-enable UPX for the Qt DLLs.
     upx_exclude=[],
     runtime_tmpdir=None,
     console=False,  # GUI app: no console window on double-click
