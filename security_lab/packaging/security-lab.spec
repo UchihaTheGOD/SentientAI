@@ -27,7 +27,29 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    # The Lab is GUI-only (PySide6 + requests + reportlab). It must NEVER
+    # bundle the backend's heavy packages: if the build venv is ever
+    # contaminated with them (e.g. someone pip-installs the backend
+    # requirements into it), PyInstaller would otherwise freeze torch +
+    # transformers into the exe and bloat it from ~100 MB to ~2.5 GB.
+    # security_lab imports none of these, so excluding them is safe.
+    excludes=[
+        "torch",
+        "transformers",
+        "peft",
+        "accelerate",
+        "bitsandbytes",
+        "app",
+        "fastapi",
+        "uvicorn",
+        "sqlalchemy",
+        "numpy",
+        "scipy",
+        "pandas",
+        "matplotlib",
+        "PIL",
+        "cv2",
+    ],
     win_no_prefer_redirects=False,
     win_private_assemblies=False,
     cipher=block_cipher,
