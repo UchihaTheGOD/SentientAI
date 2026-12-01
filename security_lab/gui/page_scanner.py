@@ -330,6 +330,14 @@ class ScannerPage(QWidget):
         """
         admin = self.ctx.admin_client
         if not getattr(admin, "is_authenticated", False):
+            # Was a silent return: the scan finished and the local copy
+            # was kept, but nothing reached the website log and the user
+            # had no idea why. Say so plainly, and where to sign in.
+            self.status_label.setText(
+                self.status_label.text()
+                + " Not reported to website: not signed in as admin."
+                " Sign in via User Management > 'Sign in as"
+                " administrator', then scan again.")
             return  # Not signed in as admin; local copy is kept.
         try:
             payload = build_scan_report_payload(result)
