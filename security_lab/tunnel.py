@@ -54,6 +54,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from typing import Optional
+from urllib.parse import urlparse
 
 PROVIDERS = ("cloudflared", "ngrok", "pinggy", "zrok")
 
@@ -65,11 +66,14 @@ _PROVIDER_BINARY = {
     "zrok": "zrok",
 }
 
-# Public URL patterns in provider stdout.
+# Public URL patterns in provider stdout. Pinggy prints two domains:
+# the free tier prints https://<random>.a.free.pinggy.link, while a
+# Pro (persistent) URL is https://<name>.a.pinggy.io — match both, or
+# a free tunnel would sit on "Waiting for the provider…" forever.
 _URL_PATTERNS = {
     "cloudflared": re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com"),
     "ngrok": re.compile(r"https://[a-zA-Z0-9-]+\.ngrok(?:-free)?\.(?:app|io)"),
-    "pinggy": re.compile(r"https://[a-zA-Z0-9-]+\.a\.pinggy\.io"),
+    "pinggy": re.compile(r"https://[a-zA-Z0-9-]+\.a\.(?:free\.)?pinggy\.(?:link|io)"),
     "zrok": re.compile(r"https://[a-zA-Z0-9-]+\.(?:share\.)?zrok\.io"),
 }
 
@@ -181,6 +185,27 @@ class Tunnel:
         self._proc = None
 
 
+def _port_from_url(local_url: str) -> str:
+    """Extract the port from an http://host:port URL.
+
+    The old code did local_url.rsplit(":", 1)[-1], which silently
+    returns a wrong value for a URL without a port ("http://localhost"
+    yields "//localhost") and passes garbage to the provider. Fail
+    cleanly with ValueError instead, so the GUI can say so.
+    """
+    try:
+        port = urlparse(local_url).port
+    except ValueError:
+        raise ValueError(
+            f"local URL has no usable port: {local_url!r} "
+            "(expected http://host:port)") from None
+    if port is None:
+        raise ValueError(
+            f"local URL has no port: {local_url!r} "
+            "(expected http://host:port)")
+    return str(port)
+
+
 def build_command(provider: str, mode: str, local_url: str,
                   tunnel_name: str = "", token: str = "") -> list[str]:
     """Build the provider command.
@@ -200,7 +225,7 @@ def build_command(provider: str, mode: str, local_url: str,
     if provider == "ngrok":
         # ngrok needs its authtoken configured by the user (ngrok config
         # add-authtoken) for both modes; this command carries no token.
-        port = local_url.rsplit(":", 1)[-1]
+        port = _port_from_url(local_url)
         if mode == "persistent" and tunnel_name:
             return ["ngrok", "http", "--domain", tunnel_name, port]
         return ["ngrok", "http", port]
@@ -209,7 +234,7 @@ def build_command(provider: str, mode: str, local_url: str,
         # "free" user (no token, 60-minute tunnels, random subdomain).
         # Pro uses the user's token as the SSH username (persistent URL,
         # no time cap). The token is never written to disk by this module.
-        port = local_url.rsplit(":", 1)[-1]
+        port = _port_from_url(local_url)
         if mode == "persistent":
             if not token:
                 raise ValueError(
@@ -225,7 +250,7 @@ def build_command(provider: str, mode: str, local_url: str,
     if provider == "zrok":
         # zrok needs its account token enabled once by the user
         # (`zrok enable <token>`); this command carries no token.
-        port = local_url.rsplit(":", 1)[-1]
+        port = _port_from_url(local_url)
         if mode == "persistent":
             if not tunnel_name:
                 raise ValueError(

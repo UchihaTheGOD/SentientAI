@@ -112,11 +112,39 @@ def test_url_patterns_match_provider_urls():
     pg = tun._URL_PATTERNS["pinggy"]
     assert pg.search("https://abc-def.a.pinggy.io")
     assert pg.search("Visit https://xyz123.a.pinggy.io for your site")
+    # Pinggy free tier prints *.a.free.pinggy.link, NOT *.a.pinggy.io —
+    # the old pattern missed every free-tier URL, leaving the GUI stuck
+    # on "Waiting for the provider to report its public URL…" forever.
+    assert pg.search("https://yqycl-98-162-69-48.a.free.pinggy.link")
+    assert pg.search("Visit https://yqycl-98-162-69-48.a.free.pinggy.link "
+                     "for your site")
+    assert pg.search("https://abc-def.a.pinggy.link")
     zk = tun._URL_PATTERNS["zrok"]
     assert zk.search("https://abc-def.share.zrok.io")
     assert zk.search("https://abc123.zrok.io")
     assert not cf.search("https://example.com")
     assert not pg.search("https://abc-def.ngrok.io")
+
+
+def test_build_ngrok_url_without_port_fails_cleanly():
+    # The old rsplit port extraction silently returned "//localhost"
+    # for a URL with no port and passed garbage to the provider.
+    import pytest
+    for bad in ("http://localhost", "http://127.0.0.1",
+                "http://127.0.0.1:abc"):
+        with pytest.raises(ValueError, match="port"):
+            tun.build_command("ngrok", "temporary", bad)
+
+
+def test_build_port_extraction_variants():
+    # Normal, trailing slash, and IPv6 loopback all yield the port.
+    assert tun.build_command(
+        "ngrok", "temporary", "http://127.0.0.1:8000/") == [
+        "ngrok", "http", "8000"]
+    cmd = tun.build_command("zrok", "temporary", "http://[::1]:8000")
+    assert cmd == ["zrok", "share", "public", "8000"]
+    cmd = tun.build_command("pinggy", "temporary", "http://127.0.0.1:9000")
+    assert "-R0:localhost:9000" in cmd
 
 
 def test_save_ngrok_authtoken_calls_config_add_authtoken(monkeypatch):

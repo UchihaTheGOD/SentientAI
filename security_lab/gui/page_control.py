@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer, QUrl
+from PySide6.QtCore import Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QFormLayout,
                                QGroupBox, QHBoxLayout, QLabel, QLineEdit,
@@ -26,6 +26,11 @@ from .workers import BackendWorker, InferenceWorker
 
 
 class ControlCenterPage(QWidget):
+    # Emitted (thread-safely, queued to the GUI thread) when a tunnel
+    # reports its public URL from tunnel.py's background reader thread.
+    # The reader must never call a widget method directly.
+    tunnel_url_ready = Signal(str)
+
     def __init__(self, ctx: AppContext, parent=None):
         super().__init__(parent)
         self.ctx = ctx
@@ -212,6 +217,11 @@ class ControlCenterPage(QWidget):
         self.btn_tunnel_save_ngrok.clicked.connect(self._save_ngrok_authtoken)
         self.btn_tunnel_start.clicked.connect(self._start_tunnel)
         self.btn_tunnel_stop.clicked.connect(self._stop_tunnel)
+        # The tunnel URL arrives from tunnel.py's background reader
+        # thread: it emits this signal (thread-safe, queued) and the
+        # slot below updates the label on the GUI thread. The reader
+        # must never call a widget method directly.
+        self.tunnel_url_ready.connect(self._on_tunnel_url)
         self._refresh_tunnel_providers()
         self._refresh_tunnel_token_ui()
 
@@ -500,6 +510,16 @@ class ControlCenterPage(QWidget):
             + (f" ({saved})" if saved else "")
             + ". Start the tunnel with the token field empty.")
 
+    def _on_tunnel_url(self, text: str) -> None:
+        """GUI-thread slot for the tunnel URL.
+
+        tunnel.py invokes on_url from its background reader thread, so
+        _start_tunnel passes a callback that emits tunnel_url_ready
+        (thread-safe, queued) instead of calling setText() directly.
+        This slot runs on the GUI thread and updates the label.
+        """
+        self.lbl_tunnel_url.setText(text)
+
     def _check_tunnel_alive(self) -> None:
         """Watchdog (GUI thread): if the tunnel process died, say so.
 
@@ -580,7 +600,11 @@ class ControlCenterPage(QWidget):
             tunnel = start_tunnel(
                 provider, mode, self.ctx.settings.api_base,
                 tunnel_name=name, token=token,
-                on_url=lambda url: self.lbl_tunnel_url.setText(
+                # Threading: tunnel.py calls on_url from its background
+                # reader thread. Emitting the signal is thread-safe
+                # (queued to the GUI thread); calling setText() here
+                # directly would be undefined behaviour.
+                on_url=lambda url: self.tunnel_url_ready.emit(
                     f"Public URL: {url}  (provider: {provider}, mode: {mode})"))
         except Exception as exc:
             self.lbl_tunnel_url.setText(f"Tunnel failed to start: {exc}")
