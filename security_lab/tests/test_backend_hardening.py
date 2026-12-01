@@ -175,3 +175,17 @@ def test_explicit_project_root_wins(monkeypatch, tmp_path):
     (proj / "run.py").write_text("")
     (proj / "app" / "main.py").write_text("")
     assert find_project_root(Settings(project_root=str(proj))) == proj
+
+
+def test_model_dirs_follow_project_root_not_a_fixed_path(tmp_path):
+    """An install in any directory resolves its model dirs under that
+    directory — the base/adapter layout is relative to the project
+    root, never a hardcoded location."""
+    from ..backend import check_artifacts
+
+    proj = tmp_path / "my-install"
+    (proj / "cyberLLMv1" / "base").mkdir(parents=True)
+    (proj / "cyberLLMv1" / "adapter").mkdir(parents=True)
+    result = check_artifacts(Settings(), proj)
+    assert result.base_dir == str(proj / "cyberLLMv1" / "base")
+    assert result.adapter_dir == str(proj / "cyberLLMv1" / "adapter")

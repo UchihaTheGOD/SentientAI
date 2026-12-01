@@ -136,6 +136,15 @@ class Settings:
             obj.allowlist = []
         if obj.device not in ("auto", "cpu", "cuda"):
             obj.device = "auto"
+        # api_base is derived from api_host/api_port on every GUI save,
+        # so a stored api_base that still equals the factory default
+        # while the host or port were changed (hand edit, or a
+        # settings.json carried to an install where the backend runs on
+        # another port) is stale: re-derive it from the host/port the
+        # user actually configured. A deliberately custom api_base
+        # (e.g. a tunnel URL) is kept as-is.
+        if not obj.api_base or obj.api_base == DEFAULT_API_BASE:
+            obj.api_base = f"http://{obj.api_host}:{obj.api_port}"
         return obj
 
 

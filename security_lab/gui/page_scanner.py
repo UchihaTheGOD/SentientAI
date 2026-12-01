@@ -9,6 +9,7 @@ rules independently of this page.
 from __future__ import annotations
 
 from pathlib import Path
+from urllib.parse import urlparse
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor
@@ -18,12 +19,14 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QGridLayout,
                                QSplitter, QTableWidget, QTableWidgetItem,
                                QTextEdit, QVBoxLayout, QWidget)
 
-from ..client import build_scan_report_payload
+from ..client import (ValidationError, build_scan_report_payload,
+                      validate_block_ip)
 from ..lab_server import start_lab_server, stop_lab_server
 from ..reports import (export_scan_csv, export_scan_html, export_scan_json,
                        export_scan_pdf, save_scan_report)
 from ..scanner.checks import ALL_CHECKS
 from ..scanner.engine import ScanConfig, Scanner
+from . import dialogs
 from .context import AppContext
 from .theme import severity_color
 from .workers import InferenceWorker, ScanWorker
@@ -175,8 +178,9 @@ class ScannerPage(QWidget):
         self.btn_exp_csv = QPushButton("Export CSV")
         self.btn_exp_pdf = QPushButton("Export PDF")
         self.btn_case = QPushButton("Create case from selected finding")
+        self.btn_block_ip = QPushButton("Block IP…")
         for btn in (self.btn_exp_html, self.btn_exp_json, self.btn_exp_csv,
-                    self.btn_exp_pdf, self.btn_case):
+                    self.btn_exp_pdf, self.btn_case, self.btn_block_ip):
             exp_row.addWidget(btn)
         exp_row.addStretch()
         layout.addLayout(exp_row)
@@ -185,6 +189,7 @@ class ScannerPage(QWidget):
         self.btn_exp_csv.clicked.connect(lambda: self._export("csv"))
         self.btn_exp_pdf.clicked.connect(lambda: self._export("pdf"))
         self.btn_case.clicked.connect(self._create_case)
+        self.btn_block_ip.clicked.connect(self._block_ip)
 
     # -- lab ------------------------------------------------------------------
     def start_lab(self) -> None:
@@ -443,3 +448,66 @@ class ScannerPage(QWidget):
                            source="scanner")
         if self.ctx.navigate:
             self.ctx.navigate("cases")
+
+    def _block_ip(self) -> None:
+        """Block an attacker's IP on the website (admin, explicit).
+
+        The IP comes from the operator (typed/pasted, e.g. copied from
+        a website log or incident) or is pre-filled from the selected
+        finding's URL when that URL's host is a public IP literal.
+        Nothing is blocked without the operator confirming, and
+        localhost/private IPs are refused. Runs in a background thread
+        so the UI never blocks, and a failed block never affects the
+        scan or the findings table.
+        """
+        admin = self.ctx.admin_client
+        if not getattr(admin, "is_authenticated", False):
+            self.status_label.setText(
+                "Sign in as admin in the app to block an IP.")
+            return
+        prefill = ""
+        f = self._selected_finding()
+        if f is not None:
+            host = urlparse(f.url or "").hostname or ""
+            try:
+                prefill = validate_block_ip(host)
+            except ValidationError:
+                prefill = ""
+        ip = dialogs.ask_text(
+            self, "Block IP",
+            "Attacker IP to block for 30 minutes:", default=prefill)
+        if ip is None:
+            return
+        ip = ip.strip()
+        if not ip:
+            self.status_label.setText("Enter an IP to block.")
+            return
+        try:
+            ip = validate_block_ip(ip)
+        except ValidationError as exc:
+            self.status_label.setText(f"Cannot block {ip}: {exc}")
+            return
+        if not dialogs.confirm(
+                self, "Block IP",
+                f"Block {ip} for 30 minutes? The website will refuse "
+                "its requests until the block expires."):
+            return
+        worker = InferenceWorker(
+            lambda: admin.block_ip(
+                ip, 30, "blocked from Security Lab scanner"), self)
+        worker.finished.connect(
+            lambda data, ip=ip: self._on_ip_blocked(data, ip))
+        worker.error.connect(
+            lambda msg, ip=ip: self._on_ip_block_failed(msg, ip))
+        worker.start()
+
+    def _on_ip_blocked(self, data: dict, ip: str) -> None:
+        block_id = data.get("id") if isinstance(data, dict) else None
+        self.status_label.setText(
+            f"Blocked {ip} for 30 min"
+            + (f" (block #{block_id})." if block_id else "."))
+        self.ctx.log_event("user-admin", f"blocked IP {ip} for 30 min",
+                           source="scanner")
+
+    def _on_ip_block_failed(self, msg: str, ip: str) -> None:
+        self.status_label.setText(f"Block failed for {ip}: {msg}")

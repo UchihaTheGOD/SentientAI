@@ -62,3 +62,29 @@ def test_hand_edited_settings_coerced_to_safe_values():
 def test_non_list_allowlist_resets_to_empty():
     s = Settings.from_dict({"allowlist": 42})
     assert s.allowlist == []
+
+
+def test_stale_default_api_base_rederived_from_host_port():
+    """A settings.json carried to an install where the backend runs on
+    another port must not keep pointing at the factory-default address:
+    api_base is derived from the host/port the user configured."""
+    s = Settings.from_dict({
+        "api_host": "192.168.1.10", "api_port": 9000,
+        "api_base": "http://127.0.0.1:8000"})
+    assert s.api_base == "http://192.168.1.10:9000"
+    assert s.api_host == "192.168.1.10"
+    assert s.api_port == 9000
+
+
+def test_custom_api_base_kept():
+    """A deliberately custom backend address (e.g. a tunnel URL) is
+    not overwritten by the host/port derivation."""
+    s = Settings.from_dict({
+        "api_host": "127.0.0.1", "api_port": 8000,
+        "api_base": "https://abc123.ngrok-free.app"})
+    assert s.api_base == "https://abc123.ngrok-free.app"
+
+
+def test_default_settings_keep_default_api_base():
+    s = Settings.from_dict({})
+    assert s.api_base == "http://127.0.0.1:8000"

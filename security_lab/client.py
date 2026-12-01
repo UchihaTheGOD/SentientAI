@@ -12,6 +12,7 @@ is kept in memory for the process lifetime.
 
 from __future__ import annotations
 
+import ipaddress
 import re
 from typing import Any
 
@@ -59,6 +60,27 @@ def _strip_html(text: str) -> str:
 
 
 MAX_SCAN_REPORT_FINDINGS = 200
+
+
+def validate_block_ip(ip: str) -> str:
+    """Validate an IP for blocking; return its normalized form.
+
+    Only public (globally routable) IPs may be blocked. Loopback,
+    private, link-local, multicast, reserved and unspecified
+    addresses are refused: blocking one would lock the operator out
+    of their own machine or lab, or block an address that never
+    reaches the website. Raises ValidationError with a plain reason.
+    """
+    text = (ip or "").strip()
+    try:
+        addr = ipaddress.ip_address(text)
+    except ValueError:
+        raise ValidationError(f"not a valid IP address: {text!r}")
+    if (addr.is_private or addr.is_loopback or addr.is_link_local
+            or addr.is_multicast or addr.is_reserved or addr.is_unspecified):
+        raise ValidationError(
+            f"cannot block localhost/private/reserved IP: {text}")
+    return str(addr)
 
 
 def build_scan_report_payload(result: Any) -> dict[str, Any]:
@@ -305,6 +327,36 @@ class BackendClient:
         self.ensure_authenticated()
         return self._post_json("/api/security/event", {
             "event": event, "detail": detail, "source": source})
+
+    def block_ip(self, ip: str, ttl_minutes: int = 30,
+                 reason: str = "") -> dict[str, Any]:
+        """Temporarily block an attacker's IP on the website.
+
+        POSTs to /api/sentinel/blocks (admin-only). The website's
+        middleware refuses requests from the blocked IP until the
+        block expires (default 30 minutes). Only public IPs may be
+        blocked — localhost/private addresses are refused client-side
+        so the operator can never lock themselves out of their own
+        lab. Raises ValidationError for a bad/refused IP, and
+        BackendError / AuthError like the other API calls; the caller
+        must catch — a failed block never fails anything else.
+        """
+        value = validate_block_ip(ip)
+        try:
+            ttl = int(ttl_minutes)
+        except (TypeError, ValueError):
+            ttl = 30
+        ttl = max(1, min(ttl, 1440))
+        self.ensure_authenticated()
+        return self._post_json("/api/sentinel/blocks", {
+            "kind": "ip", "value": value, "ttl_minutes": ttl,
+            "reason": reason})
+
+    def unblock_ip(self, block_id: int) -> dict[str, Any]:
+        """Revoke a temporary IP block by its website block id."""
+        self.ensure_authenticated()
+        return self._post_json(
+            f"/api/sentinel/blocks/{int(block_id)}/revoke", {})
 
     # -- admin user management (requires an admin session) --------------
     def list_users(self, q: str = "", role: str = "", status: str = "",
