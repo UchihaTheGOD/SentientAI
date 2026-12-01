@@ -150,6 +150,43 @@ def scan_report(body: ScanReportBody, request: Request, db: Session = Depends(ge
     return {"scan_event_id": scan_ev.id, "finding_event_ids": finding_ids,
             "queued": len(finding_ids) + 1}
 
+# -- Security Lab (.exe) general event bridge ------------------------------
+# The .exe logs everything it does locally (backend, settings, cases,
+# lab, diagnostics, inference, evaluation, user-admin, report...).
+# This endpoint is the general bridge: the .exe reports each local
+# event here, the website persists one security event, and it shows in
+# the website log and dashboard. "scan" events are NOT sent here —
+# the scan-report endpoint above already covers scans in full detail.
+_LAB_EVENT_SEVERITIES = ("info", "low", "medium", "high", "critical")
+
+
+class LabEventBody(BaseModel):
+    event: str
+    detail: str = ""
+    source: str = ""
+    category: str | None = None
+    severity: str = "info"
+
+
+@router.post("/event")
+def lab_event(body: LabEventBody, request: Request, db: Session = Depends(get_db), user: User = Depends(require_admin)):
+    from app.services.security_events import log_event
+    event = (body.event or "").strip()
+    if not event:
+        raise HTTPException(status_code=422, detail="event is required")
+    if body.severity not in _LAB_EVENT_SEVERITIES:
+        raise HTTPException(status_code=422, detail=f"unknown severity: {body.severity}")
+    ev = log_event(
+        db, event_type=f"lab.{event[:80]}",
+        category=(body.category or event)[:60],
+        severity=body.severity, confidence="high",
+        source="security-lab-exe", request=request, user_id=user.id,
+        evidence=(body.detail or "")[:2000],
+        meta={"lab_event": event[:80],
+              "lab_source": (body.source or "")[:200]})
+    # log_event auto-enqueued this event into the AI automation queue.
+    return {"event_id": ev.id, "queued": True}
+
 @router.get("/assessments")
 def list_assessments(db: Session = Depends(get_db), user: User = Depends(require_admin)):
     rows = db.query(AttactAssessment).order_by(AttactAssessment.created_at.desc()).limit(50).all()

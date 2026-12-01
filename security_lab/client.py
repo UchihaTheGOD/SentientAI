@@ -293,6 +293,19 @@ class BackendClient:
         self.ensure_authenticated()
         return self._post_json("/api/security/scan-report", payload)
 
+    def report_event(self, event: str, detail: str = "",
+                     source: str = "") -> dict[str, Any]:
+        """Report one local Security Lab event to the website log.
+
+        The website persists one security event and its automation
+        queue AI-analyses it. Best effort from the caller's side:
+        raises like the other API calls, so the caller must catch —
+        a failed report never fails the local action.
+        """
+        self.ensure_authenticated()
+        return self._post_json("/api/security/event", {
+            "event": event, "detail": detail, "source": source})
+
     # -- admin user management (requires an admin session) --------------
     def list_users(self, q: str = "", role: str = "", status: str = "",
                    sort: str = "recent", page: int = 1,
