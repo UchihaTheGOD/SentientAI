@@ -8,11 +8,13 @@ itself is never loaded here; loading happens inside the backend.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QFormLayout,
+from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox,
+                               QFileDialog, QFormLayout,
                                QGroupBox, QHBoxLayout, QLabel, QLineEdit,
                                QPlainTextEdit, QPushButton, QVBoxLayout,
                                QWidget)
@@ -204,7 +206,23 @@ class ControlCenterPage(QWidget):
         self.lbl_tunnel_url = QLabel("No tunnel running.")
         self.lbl_tunnel_url.setObjectName("muted")
         self.lbl_tunnel_url.setWordWrap(True)
-        t_layout.addWidget(self.lbl_tunnel_url)
+        # Let the user select the URL text directly as a fallback, and
+        # give them a one-tap Copy button (a plain QLabel is not
+        # selectable, so the public URL could be seen but not copied).
+        self.lbl_tunnel_url.setTextInteractionFlags(
+            Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard)
+        self.btn_tunnel_copy_url = QPushButton("Copy URL")
+        self.btn_tunnel_copy_url.setEnabled(False)
+        self.btn_tunnel_copy_url.setToolTip(
+            "Copy the tunnel's public URL to the clipboard.")
+        self.btn_tunnel_copy_url.clicked.connect(self._copy_tunnel_url)
+        url_row = QHBoxLayout()
+        url_row.addWidget(self.lbl_tunnel_url, 1)
+        url_row.addWidget(self.btn_tunnel_copy_url)
+        t_layout.addLayout(url_row)
+        # Raw public URL (without the "Public URL: … (provider: …)"
+        # display wrapper), so Copy puts just the URL on the clipboard.
+        self._tunnel_url = ""
         layout.addWidget(tunnel_box)
         self._tunnel = None
         # Watchdog: polls the tunnel process on the GUI thread and reports
@@ -517,8 +535,22 @@ class ControlCenterPage(QWidget):
         _start_tunnel passes a callback that emits tunnel_url_ready
         (thread-safe, queued) instead of calling setText() directly.
         This slot runs on the GUI thread and updates the label.
+        It also pulls the bare URL out of the display text and enables
+        the Copy button, so the user can copy just the URL.
         """
         self.lbl_tunnel_url.setText(text)
+        m = re.search(r"https://\S+", text)
+        self._tunnel_url = m.group(0).rstrip(")") if m else ""
+        self.btn_tunnel_copy_url.setEnabled(bool(self._tunnel_url))
+
+    def _copy_tunnel_url(self) -> None:
+        """Copy the tunnel's public URL (bare, no wrapper text)."""
+        if not self._tunnel_url:
+            return
+        QApplication.clipboard().setText(self._tunnel_url)
+        self.btn_tunnel_copy_url.setText("Copied!")
+        QTimer.singleShot(
+            1500, lambda: self.btn_tunnel_copy_url.setText("Copy URL"))
 
     def _check_tunnel_alive(self) -> None:
         """Watchdog (GUI thread): if the tunnel process died, say so.
@@ -619,7 +651,9 @@ class ControlCenterPage(QWidget):
         # watchdog reports the exit instead of waiting forever.
         self._tunnel_watchdog.start()
         if tunnel.public_url:
-            self.lbl_tunnel_url.setText(
+            # Route through the slot so the bare URL is stored and the
+            # Copy button is enabled, just like the on_url path.
+            self._on_tunnel_url(
                 f"Public URL: {tunnel.public_url}  (provider: {provider}, "
                 f"mode: {mode})")
         else:
@@ -639,3 +673,6 @@ class ControlCenterPage(QWidget):
         self.btn_tunnel_stop.setEnabled(False)
         self.btn_tunnel_start.setEnabled(True)
         self.lbl_tunnel_url.setText("No tunnel running.")
+        self._tunnel_url = ""
+        self.btn_tunnel_copy_url.setEnabled(False)
+        self.btn_tunnel_copy_url.setText("Copy URL")
