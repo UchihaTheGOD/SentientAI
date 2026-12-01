@@ -58,6 +58,47 @@ def _strip_html(text: str) -> str:
     return text[:300]
 
 
+MAX_SCAN_REPORT_FINDINGS = 200
+
+
+def build_scan_report_payload(result: Any) -> dict[str, Any]:
+    """Build the /api/security/scan-report payload from a ScanResult.
+
+    Findings are capped at 200; the true total rides along as
+    ``total_findings`` so the website can note any truncation in the
+    scan summary instead of silently dropping findings.
+    """
+    findings = []
+    for f in (result.findings or []):
+        findings.append(f.to_dict() if hasattr(f, "to_dict") else dict(f))
+    payload: dict[str, Any] = {
+        "target": result.target,
+        "scanner": "security-lab-exe",
+        "findings": findings[:MAX_SCAN_REPORT_FINDINGS],
+        "summary": dict(result.summary or {}),
+        "requests_made": result.requests_made,
+        "scanned_at": result.finished_at,
+        "total_findings": len(findings),
+    }
+    duration_ms = _scan_duration_ms(result)
+    if duration_ms is not None:
+        payload["duration_ms"] = duration_ms
+    return payload
+
+
+def _scan_duration_ms(result: Any) -> int | None:
+    """Scan duration in ms from started/finished ISO timestamps."""
+    from datetime import datetime
+
+    try:
+        start = datetime.fromisoformat(str(result.started_at))
+        end = datetime.fromisoformat(str(result.finished_at))
+        ms = int((end - start).total_seconds() * 1000)
+    except Exception:
+        return None
+    return ms if ms >= 0 else None
+
+
 class BackendClient:
     def __init__(self, api_base: str):
         self.api_base = api_base.rstrip("/")
@@ -233,6 +274,24 @@ class BackendClient:
         if max_new_tokens is not None:
             payload["max_new_tokens"] = max_new_tokens
         return self._post_json("/api/cyberllm/analyze", payload)
+
+    @property
+    def is_authenticated(self) -> bool:
+        """True once login() has succeeded for this session."""
+        return self._authed
+
+    def report_scan(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Report a finished Security Lab scan to the website log.
+
+        The website persists one security event per finding (plus a
+        scan summary) and its automation queue AI-analyses each one.
+        Best effort from the caller's side: raises BackendError /
+        AuthError / ValidationError like the other API calls, so the
+        scanner page must catch those — a failed report never fails
+        the scan itself.
+        """
+        self.ensure_authenticated()
+        return self._post_json("/api/security/scan-report", payload)
 
     # -- admin user management (requires an admin session) --------------
     def list_users(self, q: str = "", role: str = "", status: str = "",

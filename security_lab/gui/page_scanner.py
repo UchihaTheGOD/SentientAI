@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QGridLayout,
                                QSplitter, QTableWidget, QTableWidgetItem,
                                QTextEdit, QVBoxLayout, QWidget)
 
+from ..client import build_scan_report_payload
 from ..lab_server import start_lab_server, stop_lab_server
 from ..reports import (export_scan_csv, export_scan_html, export_scan_json,
                        export_scan_pdf, save_scan_report)
@@ -25,7 +26,7 @@ from ..scanner.checks import ALL_CHECKS
 from ..scanner.engine import ScanConfig, Scanner
 from .context import AppContext
 from .theme import severity_color
-from .workers import ScanWorker
+from .workers import InferenceWorker, ScanWorker
 
 
 class ScannerPage(QWidget):
@@ -310,7 +311,40 @@ class ScannerPage(QWidget):
             self.status_label.setText(
                 self.status_label.text()
                 + f" (Report auto-save failed: {exc})")
+        self._report_scan_to_website(result)
         self._render_table()
+
+    def _report_scan_to_website(self, result) -> None:
+        """Best-effort: report the finished scan to the website log.
+
+        The website persists one security event per finding (plus a
+        scan summary) and its automation queue AI-analyses each one.
+        A failed or skipped report never fails the scan: the local
+        report is the durable copy, and the status line says what
+        happened. Runs in a background thread so the UI never blocks.
+        """
+        admin = self.ctx.admin_client
+        if not getattr(admin, "is_authenticated", False):
+            return  # Not signed in as admin; local copy is kept.
+        try:
+            payload = build_scan_report_payload(result)
+        except Exception:
+            return
+        worker = InferenceWorker(lambda: admin.report_scan(payload), self)
+        worker.finished.connect(self._on_scan_reported)
+        worker.error.connect(self._on_scan_report_failed)
+        worker.start()
+
+    def _on_scan_reported(self, data: dict) -> None:
+        queued = data.get("queued", 0) if isinstance(data, dict) else 0
+        self.status_label.setText(
+            self.status_label.text()
+            + f" Reported to website ({queued} event(s)).")
+
+    def _on_scan_report_failed(self, msg: str) -> None:
+        self.status_label.setText(
+            self.status_label.text()
+            + " (Website report failed; local copy kept.)")
 
     def _scan_error(self, msg: str, worker) -> None:
         if worker is not self._worker:

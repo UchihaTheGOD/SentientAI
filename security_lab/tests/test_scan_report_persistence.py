@@ -217,3 +217,107 @@ def test_table_filters_do_not_change_saved_report(qapp, ctx):
     names = [f["name"] for f in data["findings"]]
     assert "High finding" in names
     assert "Low finding" in names
+
+
+# -- website reporting: best-effort, never fails the scan ------------------
+# The finished scan is also reported to the website log (one security
+# event per finding + one scan summary, AI-analysed by the Automation
+# Center). The report runs in a background thread: a dead website must
+# never lose the local report or the finished scan.
+
+
+class FakeAdminClientDown:
+    """Signed in as admin, but the website is unreachable."""
+
+    is_authenticated = True
+
+    def report_scan(self, payload):
+        from ..client import BackendError
+
+        raise BackendError("website down")
+
+
+class FakeAdminClientUp:
+    """Signed in as admin; the website accepts the report."""
+
+    is_authenticated = True
+
+    def __init__(self):
+        self.reported = None
+
+    def report_scan(self, payload):
+        self.reported = payload
+        return {"scan_event_id": 7, "finding_event_ids": [8],
+                "queued": 2}
+
+
+def _ctx_with_admin(tmp_path, admin_client):
+    settings = Settings()
+    return AppContext(
+        settings=settings, data_dir=tmp_path,
+        backend=FakeBackend(settings), client=FakeClient(),
+        admin_client=admin_client,
+        cases=CaseStore(tmp_path / "cases.json"),
+        timeline=Timeline(tmp_path / "timeline.jsonl"),
+        dirs={"reports": tmp_path / "reports", "logs": tmp_path / "logs",
+              "history": tmp_path / "history"})
+
+
+def _wait_for_status(page, text, qapp, timeout_s=5.0):
+    """Pump the Qt event loop until the status line carries `text`."""
+    import time
+
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        qapp.processEvents()
+        if text in page.status_label.text():
+            return True
+        time.sleep(0.05)
+    qapp.processEvents()
+    return text in page.status_label.text()
+
+
+def test_scan_done_reports_failure_without_losing_scan(qapp, tmp_path):
+    """Website down: the scan still completes and the local report is saved."""
+    page_ctx = _ctx_with_admin(tmp_path, FakeAdminClientDown())
+    page = ScannerPage(page_ctx)
+    worker = object()
+    page._worker = worker
+    result = _result([_finding("Exposed .env file", "High")])
+    page._scan_done(result, worker)
+
+    assert page._result is result
+    assert len(_saved_jsons(page_ctx)) == 1
+    assert _wait_for_status(page, "Website report failed", qapp)
+    assert "local copy kept" in page.status_label.text()
+
+
+def test_scan_done_reports_success_to_website(qapp, tmp_path):
+    """Website up: the scan is reported and the status line says so."""
+    admin = FakeAdminClientUp()
+    page_ctx = _ctx_with_admin(tmp_path, admin)
+    page = ScannerPage(page_ctx)
+    worker = object()
+    page._worker = worker
+    result = _result([_finding("Exposed .env file", "High")])
+    page._scan_done(result, worker)
+
+    assert _wait_for_status(page, "Reported to website", qapp)
+    assert "2 event(s)" in page.status_label.text()
+    assert admin.reported is not None
+    assert admin.reported["target"] == "http://127.0.0.1:9/"
+    assert len(admin.reported["findings"]) == 1
+    assert admin.reported["findings"][0]["name"] == "Exposed .env file"
+
+
+def test_scan_done_skips_report_when_not_admin(qapp, tmp_path):
+    """Not signed in as admin: no report is attempted, scan is unaffected."""
+    page_ctx = _ctx_with_admin(tmp_path, FakeAdminClient())
+    page = ScannerPage(page_ctx)
+    worker = object()
+    page._worker = worker
+    page._scan_done(_result([_finding("Exposed .env file", "High")]), worker)
+
+    assert len(_saved_jsons(page_ctx)) == 1
+    assert "Reported to website" not in page.status_label.text()
+    assert "Website report failed" not in page.status_label.text()

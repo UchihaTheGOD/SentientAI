@@ -39,6 +39,117 @@ def attact_run(body: AttactRunBody, request: Request, db: Session = Depends(get_
     audit_svc.record(db, "moderation.action", user=user, target_type="attact_assessment", target_id=str(assessment.id), detail=f"attact run {assessment.run_id}", request=request)
     return {"assessment_id": assessment.id, "run_id": assessment.run_id, "target": assessment.target, "request_count": assessment.request_count, "findings": len(report.findings), "status": assessment.status}
 
+
+# -- Security Lab (.exe) scan reports --------------------------------------
+# The desktop scanner runs entirely on the operator's PC and never talks
+# to the website on its own, so its findings used to live only in the
+# .exe's local timeline. This endpoint is the bridge: the .exe reports
+# each finished scan here, the website persists one security event per
+# finding (plus one scan summary), and those events show in the website
+# logs and dashboard. log_event() auto-enqueues every persisted event
+# into the AI automation queue, so the Automation Center AI-analyses
+# each reported finding; nothing here runs the AI inline.
+_SCAN_SEVERITIES = ("Critical", "High", "Medium", "Low", "Informational")
+_SCAN_CONFIDENCES = ("high", "medium", "low")
+_SCAN_STATUSES = ("suspected", "verified", "inconclusive")
+_SEVERITY_RANK = {s: i for i, s in enumerate(_SCAN_SEVERITIES)}
+_MAX_SCAN_FINDINGS = 200
+
+
+class ScanReportFinding(BaseModel):
+    name: str
+    category: str
+    severity: str
+    confidence: str
+    status: str
+    explanation: str = ""
+    evidence: str = ""
+    url: str = ""
+    impact: str = ""
+    remediation: str = ""
+    reference: str = ""
+
+
+class ScanReportBody(BaseModel):
+    target: str
+    scanner: str = "security-lab-exe"
+    findings: list[ScanReportFinding] = []
+    summary: dict[str, int] | None = None
+    requests_made: int = 0
+    duration_ms: int | None = None
+    scanned_at: str | None = None
+    total_findings: int | None = None
+
+
+def _valid_scan_target(target: str) -> bool:
+    from urllib.parse import urlparse
+    try:
+        parts = urlparse(target)
+    except Exception:
+        return False
+    return parts.scheme in ("http", "https") and bool(parts.netloc)
+
+
+@router.post("/scan-report")
+def scan_report(body: ScanReportBody, request: Request, db: Session = Depends(get_db), user: User = Depends(require_admin)):
+    from app.services.security_events import log_event
+    if not _valid_scan_target(body.target):
+        raise HTTPException(status_code=422, detail="target must be an http(s) URL")
+    if len(body.findings) > _MAX_SCAN_FINDINGS:
+        raise HTTPException(status_code=422, detail=f"at most {_MAX_SCAN_FINDINGS} findings per report")
+    if body.requests_made < 0:
+        raise HTTPException(status_code=422, detail="requests_made must be >= 0")
+    for f in body.findings:
+        if f.severity not in _SCAN_SEVERITIES:
+            raise HTTPException(status_code=422, detail=f"unknown severity: {f.severity}")
+        if f.confidence not in _SCAN_CONFIDENCES:
+            raise HTTPException(status_code=422, detail=f"unknown confidence: {f.confidence}")
+        if f.status not in _SCAN_STATUSES:
+            raise HTTPException(status_code=422, detail=f"unknown status: {f.status}")
+    # One security event per finding — comprehensively, nothing is
+    # dropped: every finding the .exe reports is logged and queued.
+    finding_ids: list[int] = []
+    for f in body.findings:
+        parts = [p for p in ((f.evidence or "").strip(),
+                             (f.explanation or "").strip()) if p]
+        ev = log_event(
+            db, event_type="attact.finding",
+            category=(f.category or "")[:60],
+            severity=f.severity, confidence=f.confidence,
+            source="security-lab-exe", request=request, user_id=user.id,
+            evidence=" | ".join(parts)[:2000],
+            meta={"target": body.target, "check": (f.name or "")[:500],
+                  "url": (f.url or "")[:500], "status": f.status,
+                  "scanner": (body.scanner or "security-lab-exe")[:200],
+                  "impact": (f.impact or "")[:500],
+                  "remediation": (f.remediation or "")[:500],
+                  "reference": (f.reference or "")[:500]})
+        finding_ids.append(ev.id)
+    total = body.total_findings if body.total_findings is not None else len(body.findings)
+    omitted = max(0, total - len(body.findings))
+    top = "info"
+    if body.findings:
+        top = min(body.findings, key=lambda f: _SEVERITY_RANK[f.severity]).severity
+    summary_text = (f"Scan of {body.target}: {len(body.findings)} finding(s), "
+                    f"{body.requests_made} request(s)")
+    if omitted:
+        summary_text += (f" ({omitted} finding(s) omitted by the "
+                         f"{_MAX_SCAN_FINDINGS}-finding cap)")
+    scan_ev = log_event(
+        db, event_type="attact.scan", category="scan", severity=top,
+        source="security-lab-exe", request=request, user_id=user.id,
+        evidence=summary_text[:2000],
+        meta={"target": body.target, "summary": body.summary or {},
+              "requests_made": body.requests_made,
+              "duration_ms": body.duration_ms,
+              "scanned_at": body.scanned_at,
+              "scanner": (body.scanner or "security-lab-exe")[:200],
+              "total_findings": total})
+    # Every persisted event was auto-enqueued by log_event, so the
+    # queued count is the number of events written.
+    return {"scan_event_id": scan_ev.id, "finding_event_ids": finding_ids,
+            "queued": len(finding_ids) + 1}
+
 @router.get("/assessments")
 def list_assessments(db: Session = Depends(get_db), user: User = Depends(require_admin)):
     rows = db.query(AttactAssessment).order_by(AttactAssessment.created_at.desc()).limit(50).all()
